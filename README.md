@@ -1,337 +1,376 @@
-# Qwen3.5 9B + vLLM-Metal Lab
+# Qwen3.5 9B + vLLM Metal + MongoDB 8
 
-Apple Silicon Mac에서 `Qwen3.5-9B` 모델을 vLLM 호환 API 서버로 실행하는 프로젝트입니다.
+Apple Silicon Mac에서 Qwen3.5 9B를 vLLM 호환 서버로 실행하고, MongoDB 8 Community에 사용자별 대화 기록을 영구 저장하는 로컬 실습 프로젝트입니다.
 
-이 프로젝트는 다음 환경에서 실제 동작을 확인했습니다.
+오래된 대화는 자동으로 요약해 모델에 전달하는 문맥 크기를 제한합니다. 원문은 삭제하지 않고 MongoDB에 계속 보존합니다.
+
+다음 환경에서 실제 동작을 확인했습니다.
 
 - Apple Silicon arm64, macOS 15.7.9
 - Mac mini M4 Pro, 통합 메모리 24GB
-- vLLM 0.27.1
-- vLLM-Metal 0.3.0 개발 릴리스
+- MongoDB Community 8.0.28 (`mongo:8.0.28-noble`)
+- vLLM 0.27.1, vLLM-Metal 0.3.0 개발 릴리스
 - `mlx-community/Qwen3.5-9B-MLX-4bit`
 
-## 주요 설정
+## 구성
 
-| 항목 | 값 |
+```text
+클라이언트
+    │ POST /api/chat (user_id + conversation_id)
+    ▼
+대화 게이트웨이 :8080
+    ├─ MongoDB 8 :27017 ─ 사용자, 대화, 전체 메시지, 압축 요약
+    └─ vLLM Metal :8000 ─ 요약 + 최근 메시지로 Qwen 응답 생성
+```
+
+| 항목 | 기본값 |
 | --- | --- |
 | 모델 | `mlx-community/Qwen3.5-9B-MLX-4bit` |
 | 모델 형식 | Apple Silicon용 MLX 4-bit |
 | 모델 파일 크기 | 약 5.6GB |
 | 최대 컨텍스트 | 8,192토큰 |
-| 최대 동시 요청 | 2개 |
-| Metal 메모리 사용률 | 70% |
-| API 주소 | `http://127.0.0.1:8000` |
-| Swagger UI | `http://127.0.0.1:8000/docs` |
+| 최대 동시 추론 | 2개 |
+| Metal 메모리 사용률 | 55% |
+| vLLM API | `http://127.0.0.1:8000` |
+| 대화 API | `http://127.0.0.1:8080` |
+| 대화 API Swagger | `http://127.0.0.1:8080/docs` |
+
+## 메모리 처리 방식
+
+이 프로젝트의 “메모리”는 두 종류입니다.
+
+1. 실행 메모리: 모델 가중치와 KV 캐시는 Mac 통합 메모리를 사용합니다. `start-server.sh`는 24GB Mac을 고려해 Metal 사용률을 55%로 제한합니다.
+2. 대화 메모리: 사용자, 대화, 메시지 원문, 요약은 MongoDB 볼륨에 저장되므로 애플리케이션을 내려도 유지됩니다.
+
+각 요청은 반드시 `user_id`와 `conversation_id`를 함께 사용합니다. 서로 다른 사용자의 기록은 섞이지 않으며, 같은 대화에 동시에 들어온 요청은 순서가 꼬이지 않도록 잠금 처리됩니다. 서로 다른 대화는 vLLM의 동시 처리 범위 안에서 병렬로 처리됩니다.
+
+기본 압축 정책은 다음과 같습니다.
+
+- 활성 메시지가 20개에 도달하면 가장 오래된 12개를 요약합니다.
+- 최근 메시지 8개는 원문 그대로 모델 문맥에 둡니다.
+- 다음 요청부터는 `누적 요약 + 최근 활성 메시지`만 모델에 전달합니다.
+- 압축된 원문에도 표시만 추가하며 MongoDB에서 삭제하지 않습니다.
+- 요약 생성이 실패해도 일반 채팅 응답은 반환하고 다음 요청에서 다시 시도합니다.
+
+임계값은 `.env`에서 변경할 수 있습니다.
+
+```dotenv
+COMPACTION_TRIGGER_MESSAGES=20
+COMPACTION_BATCH_MESSAGES=12
+COMPACTION_KEEP_RECENT_MESSAGES=8
+CONTEXT_MAX_MESSAGES=24
+```
 
 ## 1. 사전 요구사항
 
-- Apple Silicon Mac: M1, M2, M3, M4 이상
-- macOS 15 이상
+- Apple Silicon Mac(M1 이상), macOS 15 이상
 - 통합 메모리 24GB 권장
-- 약 10GB 이상의 여유 저장공간
-- `git`, `curl`, `uv`
+- 모델과 컨테이너용 여유 저장공간 10GB 이상
+- Git, curl, uv
+- Docker Desktop(MongoDB 8 실행용)
 
-CPU 아키텍처를 확인합니다.
+아키텍처가 `arm64`인지 확인합니다.
 
 ```bash
 uname -m
 ```
 
-결과가 `arm64`여야 합니다.
-
-### uv 설치
-
-Homebrew가 있다면 다음 명령을 권장합니다.
+uv가 없다면 설치합니다.
 
 ```bash
 brew install uv
 ```
 
-또는 uv 공식 설치 스크립트를 사용할 수 있습니다.
-
-```bash
-curl -LsSf https://astral.sh/uv/install.sh | sh
-```
-
-설치를 확인합니다.
-
-```bash
-uv --version
-```
-
-## 2. 프로젝트 내려받기
+## 2. 설치
 
 ```bash
 git clone https://github.com/tongnamuu/vllm-metal-lab.git
 cd vllm-metal-lab
-```
-
-## 3. 실행 환경 설치
-
-```bash
 ./scripts/setup.sh
+./scripts/download-model.sh
+cp .env.example .env
 ```
 
-이 스크립트는 다음 작업을 수행합니다.
+`setup.sh`는 프로젝트의 `.venv`에 Python 3.12, vLLM, vLLM-Metal, FastAPI, 비동기 PyMongo 드라이버를 설치합니다. 모델은 `.cache/huggingface`에 저장됩니다.
 
-1. 프로젝트 내부에 Python 3.12 arm64 가상환경을 생성합니다.
-2. macOS arm64용 vLLM 0.27.1을 설치합니다.
-3. 최신 vLLM-Metal 릴리스를 설치합니다.
-4. vLLM과 Metal 플러그인이 정상 활성화되는지 확인합니다.
+`.env.example`의 MongoDB 계정은 로컬 실습용입니다. 외부에 공개하는 환경에서는 반드시 비밀번호를 변경하고 27017/8000/8080 포트를 직접 인터넷에 노출하지 마세요.
 
-가상환경은 프로젝트의 `.venv`에 생성됩니다.
+## 3. 전체 실행
 
-## 4. 모델 다운로드
+Docker Desktop을 먼저 실행한 다음 터미널 세 개에서 아래 명령을 하나씩 실행합니다.
+
+### 터미널 1: MongoDB 8
 
 ```bash
-./scripts/download-model.sh
+./scripts/start-mongodb.sh
 ```
 
-모델은 프로젝트의 `.cache/huggingface`에 저장됩니다. 처음 한 번만 약 5.6GB를 다운로드하며, 이후 실행에서는 캐시된 모델을 사용합니다.
+정상이면 `8.0.28`이 출력됩니다. 데이터는 Docker의 `mongodb_data` 볼륨에 영구 저장됩니다.
 
-다운로드 스크립트는 일부 Mac에서 정체되는 Hugging Face Xet 전송을 끄고 일반 HTTPS 다운로드를 사용합니다.
-
-## 5. 모델과 API 웹 서버 실행
+### 터미널 2: Qwen 모델과 vLLM
 
 ```bash
 ./scripts/start-server.sh
 ```
 
-다음 로그가 나타나면 준비가 끝난 것입니다.
+다음 로그가 나타날 때까지 기다립니다.
 
 ```text
 Application startup complete.
 API server: HTTP server started
 ```
 
-이 명령 하나가 Qwen 모델과 vLLM API 서버, Swagger 웹 페이지를 함께 실행합니다.
-
-### 웹 브라우저에서 Swagger 열기
+### 터미널 3: 사용자별 대화 API와 Swagger
 
 ```bash
-open http://127.0.0.1:8000/docs
+./scripts/start-gateway.sh
 ```
 
-또는 브라우저 주소창에 다음 주소를 입력합니다.
-
-```text
-http://127.0.0.1:8000/docs
-```
-
-일반 대화에는 Swagger의 다음 API만 사용하면 됩니다.
-
-```text
-POST /v1/chat/completions
-```
-
-## 6. API 동작 확인
-
-서버가 실행 중인 상태에서 새로운 터미널을 열고 프로젝트 디렉터리로 이동합니다.
+브라우저에서 다음 주소를 엽니다.
 
 ```bash
-cd vllm-metal-lab
+open http://127.0.0.1:8080/docs
 ```
 
-### 서버 상태 확인
+일반적인 사용자 대화에는 vLLM의 복잡한 Swagger 대신 8080번 대화 API를 사용하면 됩니다.
+
+## 4. 상태 확인
 
 ```bash
-curl -i http://127.0.0.1:8000/health
+curl http://127.0.0.1:8080/health
 ```
 
-`HTTP/1.1 200 OK`가 반환되면 정상입니다. `/health` 응답 본문은 비어 있을 수 있습니다.
+정상 예시:
 
-### 로드된 모델 확인
-
-```bash
-curl http://127.0.0.1:8000/v1/models
+```json
+{
+  "status": "ok",
+  "mongodb": {"status": "ok", "version": "8.0.28"},
+  "vllm": {"status": "ok"},
+  "memory": {
+    "compaction_trigger_messages": 20,
+    "compaction_batch_messages": 12,
+    "compaction_keep_recent_messages": 8,
+    "context_max_messages": 24
+  }
+}
 ```
 
-### 기본 채팅 테스트
+`status`가 `degraded`이면 MongoDB와 게이트웨이는 실행 중이지만 vLLM 모델 서버가 준비되지 않은 상태입니다.
 
-```bash
-./scripts/test-api.sh
+## 5. Swagger에서 실제 대화하기
+
+8080번 Swagger에서 아래 세 API만 순서대로 실행하면 됩니다.
+
+### 1) 사용자 생성
+
+`POST /api/users`
+
+```json
+{
+  "display_name": "철수"
+}
 ```
 
-직접 요청하려면 다음 명령을 사용합니다.
+응답의 `user_id`를 복사합니다.
+
+### 2) 대화 생성
+
+`POST /api/users/{user_id}/conversations`
+
+경로의 `{user_id}`에 앞에서 받은 값을 넣고 다음 본문을 전송합니다.
+
+```json
+{
+  "title": "첫 번째 대화"
+}
+```
+
+응답의 `conversation_id`를 복사합니다.
+
+### 3) 채팅
+
+`POST /api/chat`
+
+```json
+{
+  "user_id": "앞에서 받은 user_id",
+  "conversation_id": "앞에서 받은 conversation_id",
+  "message": "내 이름은 철수야. 기억해줘.",
+  "enable_thinking": false,
+  "temperature": 0.2,
+  "max_tokens": 256
+}
+```
+
+같은 ID로 다시 `내 이름이 뭐지?`라고 보내면 MongoDB 기록을 읽어 답합니다.
+
+## 6. curl로 대화하기
+
+### 사용자와 대화 생성
 
 ```bash
-curl http://127.0.0.1:8000/v1/chat/completions \
+curl -X POST http://127.0.0.1:8080/api/users \
+  -H 'Content-Type: application/json' \
+  -d '{"display_name":"철수"}'
+```
+
+```bash
+curl -X POST http://127.0.0.1:8080/api/users/여기에_USER_ID/conversations \
+  -H 'Content-Type: application/json' \
+  -d '{"title":"첫 번째 대화"}'
+```
+
+### 메시지 전송
+
+```bash
+curl -X POST http://127.0.0.1:8080/api/chat \
   -H 'Content-Type: application/json' \
   -d '{
-    "model": "mlx-community/Qwen3.5-9B-MLX-4bit",
-    "messages": [
-      {
-        "role": "user",
-        "content": "맥에서 vLLM을 사용하는 장점을 설명해줘."
-      }
-    ],
-    "chat_template_kwargs": {
-      "enable_thinking": false
-    },
-    "temperature": 0.7,
+    "user_id": "여기에_USER_ID",
+    "conversation_id": "여기에_CONVERSATION_ID",
+    "message": "내 이름이 뭐지?",
+    "enable_thinking": false,
+    "temperature": 0.2,
     "max_tokens": 256
   }'
 ```
 
-### Swagger 요청 본문
-
-Swagger에서 `POST /v1/chat/completions`를 펼치고 `Try it out`을 누른 뒤 다음 JSON을 입력합니다.
-
-```json
-{
-  "model": "mlx-community/Qwen3.5-9B-MLX-4bit",
-  "messages": [
-    {
-      "role": "user",
-      "content": "한 문장으로 자기소개해줘."
-    }
-  ],
-  "chat_template_kwargs": {
-    "enable_thinking": false
-  },
-  "temperature": 0.2,
-  "max_tokens": 128
-}
-```
-
-## 7. 두 대화 동시 처리
-
-서로 다른 두 대화를 동시에 보내는 테스트입니다.
+### 대화 상태와 요약 확인
 
 ```bash
-./scripts/test-concurrency.sh
+curl http://127.0.0.1:8080/api/users/여기에_USER_ID/conversations/여기에_CONVERSATION_ID
 ```
 
-실제 테스트 결과:
+`summary`, `summary_version`, `message_count`, `active_message_count`를 확인할 수 있습니다.
 
-```text
-대화 A: 철수
-대화 B: 영희
-전체 처리 시간: 약 1.31초
-```
-
-현재 서버는 `--max-num-seqs 2`로 실행되므로 두 요청을 동시에 처리합니다. 그 이상의 요청은 대기열에서 순서를 기다립니다.
-
-vLLM은 요청을 동시에 처리하지만 사용자별 대화 기록을 자동 저장하지는 않습니다. 애플리케이션에서 사용자 또는 `conversation_id`별 `messages` 배열을 관리하고 매 요청에 포함해야 합니다.
-
-```text
-사용자 A → messages_A → vLLM
-사용자 B → messages_B → vLLM
-```
-
-## 8. 사고 모드 설정
-
-빠른 일반 응답에는 사고 모드를 끄는 것을 권장합니다.
-
-```json
-"chat_template_kwargs": {
-  "enable_thinking": false
-}
-```
-
-사고 과정을 사용하려면 `enable_thinking`을 `true`로 바꾸거나 `chat_template_kwargs`를 제거합니다. 사고 모드는 더 많은 토큰과 시간을 사용할 수 있으므로 `max_tokens`도 충분히 크게 설정해야 합니다.
-
-## 9. 서버 종료와 재실행
-
-서버를 실행한 터미널에서 `Control-C`를 누르면 종료됩니다.
-
-환경 설치와 모델 다운로드가 끝난 뒤에는 다음 명령만으로 다시 실행할 수 있습니다.
+### 전체 원문 확인
 
 ```bash
-./scripts/start-server.sh
+curl 'http://127.0.0.1:8080/api/users/여기에_USER_ID/conversations/여기에_CONVERSATION_ID/messages?include_compacted=true'
 ```
 
-## 10. 스크립트 목록
+각 메시지의 `compacted` 값으로 이미 요약된 원문인지 확인할 수 있습니다. `include_compacted=false`를 사용하면 현재 모델 문맥에 남아 있는 메시지만 반환합니다.
+
+## 7. 사용자 분리와 압축 자동 테스트
+
+MongoDB, vLLM, 게이트웨이를 모두 실행한 상태에서 다음 명령을 실행합니다.
+
+```bash
+./scripts/test-memory-api.py
+```
+
+기본값 20개보다 빠르게 압축을 확인하려면 게이트웨이를 다음처럼 실행합니다.
+
+```bash
+COMPACTION_TRIGGER_MESSAGES=4 \
+COMPACTION_BATCH_MESSAGES=2 \
+COMPACTION_KEEP_RECENT_MESSAGES=2 \
+./scripts/start-gateway.sh
+```
+
+다른 터미널에서 테스트합니다.
+
+```bash
+./scripts/test-memory-api.py
+```
+
+실제 검증 결과:
+
+```text
+MongoDB: 8.0.28
+vLLM: ok
+사용자 A 기억: 철수
+사용자 B 기억: 영희
+압축 후 기억: 철수
+압축 결과: summary_version=1 전체 메시지=4 활성 메시지=2
+```
+
+## 8. 종료와 데이터 관리
+
+vLLM과 게이트웨이는 각각 실행한 터미널에서 `Control-C`로 종료합니다.
+
+MongoDB만 종료합니다.
+
+```bash
+./scripts/stop-mongodb.sh
+```
+
+컨테이너를 종료해도 대화 기록은 Docker 볼륨에 남습니다. 다음 실행 시 그대로 이어집니다.
+
+MongoDB 볼륨까지 삭제하면 모든 사용자와 대화 기록이 영구 삭제됩니다. 정말 초기화할 때만 실행하세요.
+
+```bash
+docker compose down --volumes
+```
+
+## 9. 스크립트 목록
 
 | 스크립트 | 역할 |
 | --- | --- |
-| `scripts/setup.sh` | Python 3.12, vLLM, vLLM-Metal 설치 |
-| `scripts/download-model.sh` | Qwen3.5-9B MLX 4-bit 다운로드 |
-| `scripts/start-server.sh` | 모델과 OpenAI 호환 API 서버 실행 |
-| `scripts/test-api.sh` | 단일 채팅 API 테스트 |
-| `scripts/test-concurrency.sh` | 서로 다른 두 대화의 동시 처리 테스트 |
+| `scripts/setup.sh` | vLLM, vLLM-Metal, 대화 API 의존성 설치 |
+| `scripts/download-model.sh` | Qwen3.5 9B MLX 4-bit 모델 다운로드 |
+| `scripts/start-mongodb.sh` | MongoDB 8 시작, health와 버전 확인 |
+| `scripts/stop-mongodb.sh` | MongoDB 종료, 데이터 볼륨 보존 |
+| `scripts/start-server.sh` | Qwen 모델과 OpenAI 호환 vLLM API 시작 |
+| `scripts/start-gateway.sh` | MongoDB 기반 사용자별 대화 API와 Swagger 시작 |
+| `scripts/test-memory-api.py` | 두 사용자 기억 분리와 대화 압축 E2E 테스트 |
+| `scripts/test-api.sh` | vLLM 단일 채팅 테스트 |
+| `scripts/test-concurrency.sh` | vLLM 동시 추론 테스트 |
 
-## 11. 스크립트 없이 직접 서버 실행
+## 10. 환경 설정
 
-가상환경과 모델이 이미 설치되어 있다면 다음 명령으로 동일한 서버를 직접 실행할 수 있습니다.
+전체 설정은 `.env.example`을 참고합니다. 모델 서버의 실행 메모리 설정은 명령 앞에 환경 변수로 덮어쓸 수 있습니다.
 
 ```bash
-source .venv/bin/activate
-export HF_HOME="$PWD/.cache/huggingface"
-export HF_HUB_DISABLE_XET=1
-export UV_CACHE_DIR="$PWD/.cache/uv"
-
-vllm serve mlx-community/Qwen3.5-9B-MLX-4bit \
-  --host 127.0.0.1 \
-  --port 8000 \
-  --gpu-memory-utilization 0.70 \
-  --max-model-len 8192 \
-  --max-num-seqs 2 \
-  --language-model-only \
-  --reasoning-parser qwen3
+GPU_MEMORY_UTILIZATION=0.50 \
+MAX_MODEL_LEN=4096 \
+MAX_NUM_SEQS=1 \
+./scripts/start-server.sh
 ```
 
-## 12. 문제 해결
+24GB Mac의 기본값은 `0.55 / 8192 / 2`입니다. 메모리 부족이 발생하면 먼저 브라우저, IDE 등 큰 앱을 종료하고 위 값을 낮추세요. 동시 요청 수를 1로 낮추면 두 사용자가 대화할 수 없는 것이 아니라 추론 요청이 대기열에서 하나씩 처리됩니다.
+
+## 11. 문제 해결
+
+### Docker 자격 증명 단계에서 이미지 다운로드가 멈춤
+
+Docker Desktop을 완전히 종료했다가 다시 실행한 뒤 아래 명령으로 공개 이미지를 먼저 받습니다.
+
+```bash
+docker pull mongo:8.0.28-noble
+```
 
 ### `Connection refused`
 
-서버가 실행 중인지 확인하고 `Application startup complete` 로그가 나타날 때까지 기다립니다.
+아래 순서로 확인합니다.
 
 ```bash
+docker compose ps
 curl -i http://127.0.0.1:8000/health
+curl http://127.0.0.1:8080/health
 ```
 
-### 8000번 포트가 이미 사용 중인 경우
+### 포트가 이미 사용 중임
 
 ```bash
+lsof -nP -iTCP:27017 -sTCP:LISTEN
 lsof -nP -iTCP:8000 -sTCP:LISTEN
+lsof -nP -iTCP:8080 -sTCP:LISTEN
 ```
 
-기존 서버를 종료하거나 `scripts/start-server.sh`의 `--port 8000`을 다른 포트로 변경합니다.
+### 모델 응답의 `content`가 비어 있음
 
-### 메모리가 부족한 경우
+요청의 `enable_thinking`을 `false`로 두거나 `max_tokens`를 늘립니다.
 
-다른 메모리 사용량이 큰 앱을 종료합니다. 그래도 부족하면 `scripts/start-server.sh`에서 다음 값을 낮춥니다.
+### MongoDB 계정 변경 후 인증 실패
 
-```text
---gpu-memory-utilization 0.60
---max-model-len 4096
---max-num-seqs 1
-```
+MongoDB 초기 계정은 볼륨을 처음 만들 때만 적용됩니다. 기존 볼륨을 유지하면서 `.env`의 계정만 바꾸면 일치하지 않습니다. 기존 계정을 사용하거나, 필요한 데이터를 백업한 뒤 볼륨을 초기화하세요.
 
-### 응답의 `content`가 비어 있는 경우
+## API 역할 정리
 
-사고 모드가 `max_tokens`를 모두 사용했을 가능성이 있습니다. 요청에 다음 값을 넣습니다.
+- 애플리케이션 대화: `http://127.0.0.1:8080/docs`의 `/api/*`
+- 모델 자체 테스트: `http://127.0.0.1:8000/docs`의 `/v1/chat/completions`
+- MongoDB는 직접 호출하지 않고 게이트웨이가 관리합니다.
 
-```json
-"chat_template_kwargs": {
-  "enable_thinking": false
-}
-```
-
-### 모델 다운로드가 느리거나 멈추는 경우
-
-반드시 프로젝트의 다운로드 스크립트를 사용합니다.
-
-```bash
-./scripts/download-model.sh
-```
-
-### Python 아키텍처 오류
-
-```bash
-.venv/bin/python -c 'import platform; print(platform.machine())'
-```
-
-결과가 `arm64`인지 확인합니다. `setup.sh`는 프로젝트 내부에 호환되는 Python 3.12 환경을 자동 생성합니다.
-
-## 검증 결과
-
-- 모델 메모리: 약 5.04GB
-- KV 캐시: 약 5.67GB
-- 최대 8,192토큰 요청 동시 처리 설정: 2개
-- 기본 채팅 테스트: 31토큰, 약 1.4초
-- 동시 대화 테스트: 철수/영희 대화 분리 성공, 약 1.31초
-- `/health`, `/v1/models`, `/v1/chat/completions`: 정상 응답 확인
-
-가상환경과 모든 모델·설치 캐시는 프로젝트 디렉터리 안에 저장됩니다.
+가상환경, 모델 캐시, 로그는 프로젝트 내부에 저장되고 MongoDB 대화 데이터는 Docker 볼륨에 저장됩니다.
