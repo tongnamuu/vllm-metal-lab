@@ -4,6 +4,10 @@ Apple Silicon Mac에서 Qwen3.5 9B를 vLLM 호환 서버로 실행하고, MongoD
 
 현재 질문과 의미적으로 가까운 과거 메시지는 다른 대화에서도 검색합니다. 오래된 대화는 자동으로 요약해 모델 문맥 크기를 제한하며, 원문은 삭제하지 않고 MongoDB에 계속 보존합니다.
 
+MongoDB와 Search를 **별도 Kubernetes Pod**로 실습하려면 [Docker Desktop Kubernetes 안내](docs/kubernetes-local.md)를 사용하세요. 기존 Compose 방식과 데이터·포트를 분리하며, 모델과 게이트웨이는 계속 macOS에서 실행합니다.
+
+직접 개발 Kubernetes에 설치하려면 [개념·CRD·수동 설치 안내](docs/kubernetes-dev-guide.md)를 참고하세요. `mongod`/`mongot`, CRD/CR/Operator 차이, 관리자 권한, TLS와 계정, 전문·벡터 검색 테스트를 순서대로 설명합니다.
+
 다음 환경에서 실제 동작을 확인했습니다.
 
 - Apple Silicon arm64, macOS 15.7.9
@@ -389,6 +393,7 @@ docker compose down --volumes
 | `scripts/test-memory-api.py` | 사용자 격리, 교차 대화 검색, 압축 E2E 테스트 |
 | `scripts/test-api.sh` | vLLM 단일 채팅 테스트 |
 | `scripts/test-concurrency.sh` | vLLM 동시 추론 테스트 |
+| `scripts/k8s-local.py` | Docker Desktop Kubernetes 배포·상태·포트 전달·게이트웨이·검색 테스트 |
 
 ## 10. 환경 설정
 

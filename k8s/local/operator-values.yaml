@@ -1,0 +1,19 @@
+# Only this namespace is watched. CRDs and webhook RBAC are cluster-scoped.
+operator:
+  name: vllm-mongodb-operator
+  watchNamespace: vllm-memory-lab
+  watchedResources:
+    - mongodbcommunity
+    - mongodbsearch
+  enableClusterMongoDBRoles: false
+  telemetry:
+    enabled: false
+  webhook:
+    name: vllm-memory-lab-webhook
+  resources:
+    requests:
+      cpu: 100m
+      memory: 200Mi
+    limits:
+      cpu: "1"
+      memory: 512Mi

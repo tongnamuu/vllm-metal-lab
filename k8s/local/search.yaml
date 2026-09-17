@@ -1,0 +1,31 @@
+apiVersion: mongodb.com/v1
+kind: MongoDBSearch
+metadata:
+  name: memory-db
+  namespace: vllm-memory-lab
+spec:
+  version: "1.70.1"
+  source:
+    mongodbResourceRef:
+      name: memory-db
+    username: search-sync-source
+    passwordSecretRef:
+      name: memory-db-search-sync-source-password
+      key: password
+  security:
+    tls:
+      certificateKeySecretRef:
+        name: memory-db-search-tls
+  observability:
+    metricsForwarder:
+      mode: disabled
+  clusters:
+    - replicas: 1
+      # Small local experiment only; tune from observed load for real workloads.
+      resourceRequirements:
+        requests: {cpu: 500m, memory: 1Gi}
+        limits: {cpu: "2", memory: 3Gi}
+      jvmFlags: [-Xms256m, -Xmx1g]
+      persistence:
+        single:
+          storage: 2Gi

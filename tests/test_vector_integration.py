@@ -17,7 +17,7 @@ from gateway.vllm_client import VLLMClient
 
 @unittest.skipUnless(
     os.getenv("RUN_MONGODB_VECTOR_TESTS") == "1",
-    "set RUN_MONGODB_VECTOR_TESTS=1 with Atlas Local running",
+    "set RUN_MONGODB_VECTOR_TESTS=1 with MongoDB Search running",
 )
 class VectorIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
