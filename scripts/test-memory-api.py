@@ -18,12 +18,19 @@ async def create_identity(
     )
     user_response.raise_for_status()
     user_id = user_response.json()["user_id"]
+    conversation_id = await create_conversation(client, user_id, display_name)
+    return user_id, conversation_id
+
+
+async def create_conversation(
+    client: httpx.AsyncClient, user_id: str, title: str
+) -> str:
     conversation_response = await client.post(
         f"{BASE_URL}/api/users/{user_id}/conversations",
-        json={"title": f"{display_name}의 테스트 대화"},
+        json={"title": f"{title}의 테스트 대화"},
     )
     conversation_response.raise_for_status()
-    return user_id, conversation_response.json()["conversation_id"]
+    return conversation_response.json()["conversation_id"]
 
 
 async def chat(
@@ -44,17 +51,43 @@ async def chat(
     return response.json()
 
 
+async def wait_for_memory(
+    client: httpx.AsyncClient, user_id: str, query: str, expected: str
+) -> list[dict]:
+    for _ in range(30):
+        response = await client.post(
+            f"{BASE_URL}/api/users/{user_id}/memory/search",
+            json={"query": query, "limit": 5},
+        )
+        response.raise_for_status()
+        memories = response.json()["memories"]
+        if any(expected in memory["content"] for memory in memories):
+            return memories
+        await asyncio.sleep(1)
+    raise AssertionError("vector search index did not return a memory in time")
+
+
 async def main() -> None:
     async with httpx.AsyncClient(timeout=180) as client:
-        health = (await client.get(f"{BASE_URL}/health")).json()
+        health_response = await client.get(f"{BASE_URL}/health")
+        health_response.raise_for_status()
+        health = health_response.json()
         print("MongoDB:", health["mongodb"]["version"])
         print("vLLM:", health["vllm"]["status"])
+        print("Vector Search:", health["vector_search"]["status"])
+        assert health["vector_search"]["status"] == "ready", health
+        assert health["status"] == "ok", health
 
         user_a, conversation_a = await create_identity(client, "철수 사용자")
         user_b, conversation_b = await create_identity(client, "영희 사용자")
 
         await asyncio.gather(
-            chat(client, user_a, conversation_a, "내 이름은 철수야. 기억해줘."),
+            chat(
+                client,
+                user_a,
+                conversation_a,
+                "내 이름은 철수야. 좋아하는 음료는 유자차야. 기억해줘.",
+            ),
             chat(client, user_b, conversation_b, "내 이름은 영희야. 기억해줘."),
         )
         recall_a, recall_b = await asyncio.gather(
@@ -68,6 +101,39 @@ async def main() -> None:
         assert "영희" in answer_b and "철수" not in answer_b, answer_b
         print("사용자 A 기억:", answer_a)
         print("사용자 B 기억:", answer_b)
+
+        memories_a = await wait_for_memory(client, user_a, "좋아하는 음료", "유자차")
+        assert any("유자차" in memory["content"] for memory in memories_a), memories_a
+        memories_b_response = await client.post(
+            f"{BASE_URL}/api/users/{user_b}/memory/search",
+            json={"query": "좋아하는 음료", "limit": 5},
+        )
+        memories_b_response.raise_for_status()
+        memories_b = memories_b_response.json()["memories"]
+        assert all("유자차" not in memory["content"] for memory in memories_b), memories_b
+        assert all(memory["conversation_id"] == conversation_b for memory in memories_b)
+        denied = await client.get(
+            f"{BASE_URL}/api/users/{user_b}/conversations/{conversation_a}"
+        )
+        assert denied.status_code == 404, denied.text
+
+        conversation_a_second = await create_conversation(
+            client, user_a, "철수의 두 번째 대화"
+        )
+        vector_recall = await chat(
+            client,
+            user_a,
+            conversation_a_second,
+            "내가 좋아한다고 말한 음료가 뭐였지? 한 단어로 답해줘.",
+        )
+        assert "유자차" in vector_recall["content"], vector_recall
+        assert vector_recall["vector_search"]["retrieved_count"] >= 1, vector_recall
+        assert vector_recall["vector_search"]["error"] is None, vector_recall
+        assert all(
+            memory["conversation_id"] == conversation_a
+            for memory in vector_recall["vector_search"]["memories"]
+        ), vector_recall
+        print("다른 대화의 벡터 기억:", vector_recall["content"])
 
         trigger = health["memory"]["compaction_trigger_messages"]
         compaction_seen = bool(recall_a["compaction"]["performed"])
@@ -97,6 +163,7 @@ async def main() -> None:
         messages_response.raise_for_status()
         messages = messages_response.json()["messages"]
         assert any(message["compacted"] for message in messages), messages
+        assert all(message["embedded"] for message in messages), messages
 
         after_compaction = await chat(
             client,

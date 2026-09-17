@@ -4,14 +4,9 @@ set -euo pipefail
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$PROJECT_ROOT"
 
-if [[ -f .env ]]; then
-  set -a
-  source .env
-  set +a
-fi
+export HF_HOME="${HF_HOME:-$PROJECT_ROOT/.cache/huggingface}"
+export HF_HUB_DISABLE_XET=1
 
 source "$PROJECT_ROOT/.venv/bin/activate"
 
-exec uvicorn gateway.main:app \
-  --host "${GATEWAY_HOST:-127.0.0.1}" \
-  --port "${GATEWAY_PORT:-8080}"
+exec python -m gateway.run

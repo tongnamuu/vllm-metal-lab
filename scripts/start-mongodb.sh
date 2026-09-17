@@ -4,9 +4,15 @@ set -euo pipefail
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$PROJECT_ROOT"
 
+if [[ -f .env ]]; then
+  set -a
+  source .env
+  set +a
+fi
+
 docker compose up -d mongodb
 
-for attempt in $(seq 1 40); do
+for attempt in $(seq 1 90); do
   status="$(docker inspect --format='{{.State.Health.Status}}' vllm-metal-lab-mongodb 2>/dev/null || true)"
   if [[ "$status" == "healthy" ]]; then
     docker compose exec -T mongodb mongosh \

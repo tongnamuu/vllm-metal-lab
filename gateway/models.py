@@ -48,6 +48,22 @@ class CompactionInfo(BaseModel):
     error: str | None = None
 
 
+class RetrievedMemoryResponse(BaseModel):
+    message_id: str
+    conversation_id: str
+    role: Literal["user", "assistant"]
+    content: str
+    score: float
+    created_at: datetime
+
+
+class VectorSearchInfo(BaseModel):
+    performed: bool
+    retrieved_count: int
+    memories: list[RetrievedMemoryResponse]
+    error: str | None = None
+
+
 class ChatResponse(BaseModel):
     conversation_id: str
     message_id: str
@@ -55,6 +71,18 @@ class ChatResponse(BaseModel):
     content: str
     usage: dict[str, int | None]
     compaction: CompactionInfo
+    vector_search: VectorSearchInfo
+
+
+class VectorSearchRequest(BaseModel):
+    query: str = Field(min_length=1, max_length=20_000)
+    limit: int = Field(default=5, ge=1, le=20)
+
+
+class VectorSearchResponse(BaseModel):
+    user_id: str
+    query: str
+    memories: list[RetrievedMemoryResponse]
 
 
 class MessageResponse(BaseModel):
@@ -63,6 +91,7 @@ class MessageResponse(BaseModel):
     role: Literal["user", "assistant"]
     content: str
     compacted: bool
+    embedded: bool
     created_at: datetime
 
 

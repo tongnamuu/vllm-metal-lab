@@ -31,6 +31,8 @@ class FakeDatabase:
             {"_id": "m2", "role": "assistant", "content": "기억할게요"},
         ]
         self.applied: tuple[list[str], str] | None = None
+        self.vector_candidates: list[dict[str, Any]] = []
+        self.vector_request: dict[str, Any] = {}
 
     async def get_conversation(
         self, _user_id: str, _conversation_id: str
@@ -52,8 +54,12 @@ class FakeDatabase:
         self, _conversation_id: str, _limit: int
     ) -> list[dict[str, Any]]:
         return [
-            {"role": "user", "content": "내 이름이 뭐지?"},
+            {"_id": "recent-1", "role": "user", "content": "내 이름이 뭐지?"},
         ]
+
+    async def vector_search(self, **_kwargs: Any) -> list[dict[str, Any]]:
+        self.vector_request = _kwargs
+        return self.vector_candidates
 
 
 class FakeVLLM:
@@ -69,6 +75,16 @@ class FakeVLLM:
         return "사용자 이름은 철수이며 기존 약속을 유지한다.", {
             "total_tokens": 20
         }
+
+
+class FakeEmbeddings:
+    model_name = "test/embeddings"
+
+    async def encode_query(self, _text: str) -> list[float]:
+        return [1.0, 0.0]
+
+    async def encode_passages(self, _texts: list[str]) -> list[list[float]]:
+        return [[1.0, 0.0] for _ in _texts]
 
 
 class ConversationMemoryTests(unittest.IsolatedAsyncioTestCase):
@@ -107,10 +123,50 @@ class ConversationMemoryTests(unittest.IsolatedAsyncioTestCase):
         database = FakeDatabase(active_count=2, summary="사용자 이름은 철수")
         service = ConversationMemoryService(database, FakeVLLM(), self.settings)
 
-        context = await service._build_context("conversation-1")
+        context, retrieved = await service._build_context(
+            "user-1", "conversation-1"
+        )
 
         self.assertIn("사용자 이름은 철수", context[0]["content"])
         self.assertEqual(context[-1]["content"], "내 이름이 뭐지?")
+
+        self.assertEqual(database.vector_request, {})
+        self.assertEqual(retrieved, [])
+
+    async def test_context_contains_user_scoped_vector_memory(self) -> None:
+        database = FakeDatabase(active_count=1)
+        database.vector_candidates = [
+            {
+                "_id": "old-1",
+                "conversation_id": "conversation-old",
+                "role": "user",
+                "content": "내가 좋아하는 음료는 유자차야.",
+                "score": 0.91,
+            },
+            {
+                "_id": "recent-1",
+                "conversation_id": "conversation-1",
+                "role": "user",
+                "content": "내 이름이 뭐지?",
+                "score": 0.90,
+            },
+        ]
+        service = ConversationMemoryService(
+            database, FakeVLLM(), self.settings, FakeEmbeddings()
+        )
+
+        context, retrieved = await service._build_context(
+            "user-1",
+            "conversation-1",
+            query_embedding=[1.0, 0.0],
+        )
+
+        self.assertEqual([memory["_id"] for memory in retrieved], ["old-1"])
+        self.assertIn("좋아하는 음료는 유자차", context[0]["content"])
+        self.assertEqual(context[-1]["content"], "내 이름이 뭐지?")
+        self.assertEqual(database.vector_request["user_id"], "user-1")
+        self.assertEqual(database.vector_request["embedding_model"], "test/embeddings")
+        self.assertEqual(database.vector_request["exclude_message_ids"], ["recent-1"])
 
 
 if __name__ == "__main__":

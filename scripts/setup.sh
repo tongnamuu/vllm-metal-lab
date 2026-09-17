@@ -33,5 +33,4 @@ VLLM_METAL_WHEEL_URL="$(
 uv pip install "$VLLM_METAL_WHEEL_URL"
 uv pip install -r "$PROJECT_ROOT/requirements-gateway.txt"
 
-python -c 'import platform, pymongo, vllm, vllm_metal; print("Python architecture:", platform.machine()); print("vLLM:", vllm.__version__); print("vLLM-Metal: installed"); print("PyMongo:", pymongo.version)'
-
+python -c 'import platform, pymongo, torch, transformers, vllm, vllm_metal; print("Python architecture:", platform.machine()); print("vLLM:", vllm.__version__); print("vLLM-Metal: installed"); print("PyMongo:", pymongo.version); print("PyTorch:", torch.__version__); print("Transformers:", transformers.__version__)'

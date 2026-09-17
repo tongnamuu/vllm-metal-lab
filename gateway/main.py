@@ -1,12 +1,15 @@
 from __future__ import annotations
 
-from contextlib import asynccontextmanager
+import os
+from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
+from pymongo.errors import PyMongoError
 
 from gateway.config import Settings
 from gateway.database import ConversationDatabase
+from gateway.embeddings import EmbeddingError, LocalEmbeddingService
 from gateway.memory import ConversationBusyError, ConversationMemoryService
 from gateway.models import (
     ChatRequest,
@@ -17,7 +20,11 @@ from gateway.models import (
     CreateUserRequest,
     MessageListResponse,
     MessageResponse,
+    RetrievedMemoryResponse,
     UserResponse,
+    VectorSearchInfo,
+    VectorSearchRequest,
+    VectorSearchResponse,
 )
 from gateway.vllm_client import VLLMClient, VLLMError
 
@@ -26,29 +33,49 @@ from gateway.vllm_client import VLLMClient, VLLMError
 async def lifespan(app: FastAPI):
     settings = Settings.from_env()
     database = ConversationDatabase(settings.mongodb_uri, settings.mongodb_database)
-    await database.start()
-    vllm = VLLMClient(
-        settings.vllm_base_url,
-        settings.vllm_model,
-        settings.vllm_timeout_seconds,
-    )
-    app.state.settings = settings
-    app.state.database = database
-    app.state.vllm = vllm
-    app.state.memory = ConversationMemoryService(database, vllm, settings)
-    try:
+    async with AsyncExitStack() as stack:
+        stack.push_async_callback(database.close)
+        await database.start()
+        embeddings: LocalEmbeddingService | None = None
+        if settings.vector_search_enabled:
+            await database.ensure_vector_index(
+                settings.vector_search_index,
+                settings.embedding_dimensions,
+                settings.vector_index_timeout_seconds,
+            )
+            embeddings = LocalEmbeddingService(
+                settings.embedding_model,
+                settings.embedding_dimensions,
+                settings.embedding_max_length,
+                cache_dir=os.getenv("HF_HOME"),
+            )
+            await embeddings.start()
+        vllm = VLLMClient(
+            settings.vllm_base_url,
+            settings.vllm_model,
+            settings.vllm_timeout_seconds,
+        )
+        stack.push_async_callback(vllm.close)
+        app.state.settings = settings
+        app.state.database = database
+        app.state.vllm = vllm
+        app.state.memory = ConversationMemoryService(
+            database, vllm, settings, embeddings
+        )
+        app.state.embedding_backfilled = 0
+        if settings.vector_backfill_on_start:
+            app.state.embedding_backfilled = (
+                await app.state.memory.backfill_embeddings()
+            )
         yield
-    finally:
-        await vllm.close()
-        await database.close()
 
 
 app = FastAPI(
     title="vLLM MongoDB Conversation Gateway",
-    version="1.0.0",
+    version="1.1.0",
     description=(
-        "MongoDB 8에 사용자별 전체 대화를 저장하고, 오래된 대화는 요약해 "
-        "Qwen3.5 vLLM 서버에 전달하는 API입니다."
+        "MongoDB 8에 사용자별 전체 대화와 임베딩을 저장하고, 벡터 검색된 "
+        "장기 기억과 압축 요약을 Qwen3.5 vLLM 서버에 전달하는 API입니다."
     ),
     lifespan=lifespan,
 )
@@ -76,6 +103,17 @@ def _conversation_response(document: dict[str, Any]) -> ConversationResponse:
     )
 
 
+def _memory_response(document: dict[str, Any]) -> RetrievedMemoryResponse:
+    return RetrievedMemoryResponse(
+        message_id=document["_id"],
+        conversation_id=document["conversation_id"],
+        role=document["role"],
+        content=document["content"],
+        score=document["score"],
+        created_at=document["created_at"],
+    )
+
+
 @app.get("/")
 async def root() -> dict[str, str]:
     return {
@@ -91,10 +129,34 @@ async def health(request: Request) -> dict[str, Any]:
     vllm: VLLMClient = request.app.state.vllm
     settings: Settings = request.app.state.settings
     vllm_healthy = await vllm.is_healthy()
+    vector_status = "disabled"
+    mongodb: dict[str, str] = {"status": "ok"}
+    try:
+        mongodb["version"] = await database.server_version()
+        if settings.vector_search_enabled:
+            vector_status = await database.vector_index_status(
+                settings.vector_search_index
+            )
+    except PyMongoError:
+        mongodb = {"status": "unavailable"}
+        if settings.vector_search_enabled:
+            vector_status = "unavailable"
+    healthy = (
+        vllm_healthy
+        and mongodb["status"] == "ok"
+        and vector_status in {"disabled", "READY"}
+    )
     return {
-        "status": "ok" if vllm_healthy else "degraded",
-        "mongodb": {"status": "ok", "version": await database.server_version()},
+        "status": "ok" if healthy else "degraded",
+        "mongodb": mongodb,
         "vllm": {"status": "ok" if vllm_healthy else "unavailable"},
+        "vector_search": {
+            "status": vector_status.lower(),
+            "index": settings.vector_search_index,
+            "embedding_model": settings.embedding_model,
+            "dimensions": settings.embedding_dimensions,
+            "backfilled_messages": request.app.state.embedding_backfilled,
+        },
         "memory": {
             "compaction_trigger_messages": settings.compaction_trigger_messages,
             "compaction_batch_messages": settings.compaction_batch_messages,
@@ -104,8 +166,6 @@ async def health(request: Request) -> dict[str, Any]:
             "context_max_messages": settings.context_max_messages,
         },
     }
-
-
 
 @app.post(
     "/api/users", response_model=UserResponse, status_code=status.HTTP_201_CREATED
@@ -175,10 +235,36 @@ async def list_messages(
                 role=document["role"],
                 content=document["content"],
                 compacted=document.get("compacted_at") is not None,
+                embedded=document.get("embedding") is not None,
                 created_at=document["created_at"],
             )
             for document in documents
         ],
+    )
+
+
+@app.post(
+    "/api/users/{user_id}/memory/search",
+    response_model=VectorSearchResponse,
+)
+async def search_memory(
+    user_id: str,
+    payload: VectorSearchRequest,
+    database: ConversationDatabase = Depends(get_database),
+    memory: ConversationMemoryService = Depends(get_memory),
+) -> VectorSearchResponse:
+    if await database.get_user(user_id) is None:
+        raise HTTPException(status_code=404, detail="user not found")
+    try:
+        documents = await memory.search_memories(
+            user_id, payload.query.strip(), payload.limit
+        )
+    except (EmbeddingError, PyMongoError) as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return VectorSearchResponse(
+        user_id=user_id,
+        query=payload.query.strip(),
+        memories=[_memory_response(document) for document in documents],
     )
 
 
@@ -204,6 +290,11 @@ async def chat(
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     compaction = result["compaction"]
+    vector_search = result["vector_search"]
+    retrieved_memories = [
+        _memory_response(document)
+        for document in vector_search["retrieved_memories"]
+    ]
     return ChatResponse(
         conversation_id=result["conversation_id"],
         message_id=result["message_id"],
@@ -214,5 +305,11 @@ async def chat(
             compacted_messages=compaction.compacted_messages,
             summary_version=compaction.summary_version,
             error=compaction.error,
+        ),
+        vector_search=VectorSearchInfo(
+            performed=vector_search["performed"],
+            retrieved_count=len(retrieved_memories),
+            memories=retrieved_memories,
+            error=vector_search["error"],
         ),
     )

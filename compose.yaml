@@ -1,25 +1,22 @@
 services:
   mongodb:
-    image: mongo:8.0.28-noble
+    image: mongodb/mongodb-atlas-local:8.3.4
+    hostname: mongodb
     container_name: vllm-metal-lab-mongodb
     restart: "no"
     environment:
-      MONGO_INITDB_ROOT_USERNAME: ${MONGO_ROOT_USERNAME:-vllm}
-      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_ROOT_PASSWORD:-vllm-local}
+      MONGODB_INITDB_ROOT_USERNAME: ${MONGO_ROOT_USERNAME:-vllm}
+      MONGODB_INITDB_ROOT_PASSWORD: ${MONGO_ROOT_PASSWORD:-vllm-local}
     ports:
       - "127.0.0.1:27017:27017"
     volumes:
-      - mongodb_data:/data/db
-    healthcheck:
-      test:
-        [
-          "CMD-SHELL",
-          "mongosh --quiet --username \"$$MONGO_INITDB_ROOT_USERNAME\" --password \"$$MONGO_INITDB_ROOT_PASSWORD\" --authenticationDatabase admin --eval 'quit(db.adminCommand({ ping: 1 }).ok ? 0 : 2)'",
-        ]
-      interval: 3s
-      timeout: 5s
-      retries: 30
-      start_period: 10s
+      # Keep separate from the previous mongo:8.0 volume. Migrate via dump/restore.
+      - mongodb_atlas_data:/data/db
+      - mongodb_configdb:/data/configdb
+      - mongodb_mongot:/data/mongot
+    # Use the image's health check: it waits for both mongod and mongot.
 
 volumes:
-  mongodb_data:
+  mongodb_atlas_data:
+  mongodb_configdb:
+  mongodb_mongot:
