@@ -1,0 +1,22 @@
+services:
+  mongodb:
+    image: mongodb/mongodb-atlas-local:8.3.4
+    hostname: mongodb
+    container_name: vllm-metal-lab-mongodb
+    restart: "no"
+    environment:
+      MONGODB_INITDB_ROOT_USERNAME: ${MONGO_ROOT_USERNAME:-vllm}
+      MONGODB_INITDB_ROOT_PASSWORD: ${MONGO_ROOT_PASSWORD:-vllm-local}
+    ports:
+      - "127.0.0.1:27017:27017"
+    volumes:
+      # Keep separate from the previous mongo:8.0 volume. Migrate via dump/restore.
+      - mongodb_atlas_data:/data/db
+      - mongodb_configdb:/data/configdb
+      - mongodb_mongot:/data/mongot
+    # Use the image's health check: it waits for both mongod and mongot.
+
+volumes:
+  mongodb_atlas_data:
+  mongodb_configdb:
+  mongodb_mongot:

@@ -1,0 +1,2 @@
+# Local TLS provisioning without a cluster-wide cert-manager installation.
+cryptography>=46,<51

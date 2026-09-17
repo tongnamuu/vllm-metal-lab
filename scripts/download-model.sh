@@ -8,4 +8,4 @@ export HF_HUB_DISABLE_XET=1
 source "$PROJECT_ROOT/.venv/bin/activate"
 
 hf download mlx-community/Qwen3.5-9B-MLX-4bit
-
+hf download intfloat/multilingual-e5-small
